@@ -397,12 +397,7 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     runas_current("--wait-handoff")
 }
 
-pub fn request_admin_startup() -> Result<(), String> {
-    // Never forward the login switch or caller-supplied arguments to the child.
-    runas_current("--silent")
-}
-
-fn runas_current(arg: &str) -> Result<(), String> {
+pub(crate) fn runas_current(arg: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     let exe = std::env::current_exe().map_err(|_| "无法获取程序路径")?;
     let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();

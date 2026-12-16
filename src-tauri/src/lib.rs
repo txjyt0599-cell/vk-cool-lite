@@ -391,14 +391,12 @@ fn open_or_focus_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // The UAC parent must not own the singleton or start the engine.
-    let Some(start_silent) = startup::launch_mode(
-        std::env::args_os().skip(1),
-        is_elevated,
-        telemetry::request_admin_startup,
-    ) else {
+    // The elevated helper only changes the scheduled task, never starts the engine.
+    if let Some(enabled) = startup::helper_action(std::env::args_os().skip(1)) {
+        let _ = startup::run_helper(enabled);
         return;
-    };
+    }
+    let start_silent = startup::start_silent(std::env::args_os().skip(1));
     if !acquire_single_instance_mutex() {
         return;
     }
