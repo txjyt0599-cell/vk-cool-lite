@@ -1,5 +1,6 @@
 mod compositor;
 mod pawnio;
+mod startup;
 mod telemetry;
 mod usb_display;
 
@@ -77,6 +78,7 @@ impl SharedEngine {
             telemetry: Mutex::new(initial_telemetry),
             device: Mutex::new(DeviceStatus {
                 connected: false,
+ sent_frames:0,
                 device_name: "Vk-Copl-08".to_string(),
                 resolution: "480x480".to_string(),
                 error: Some("正在连接设备...".to_string()),
@@ -113,9 +115,10 @@ fn spawn_engine_loop(engine: Arc<SharedEngine>) {
         let _ = usb.connect();
         *engine.device.lock() = usb.status();
 
-        let mut last_telemetry = Instant::now() - Duration::from_secs(2);
+ let mut last_telemetry = None;
         let mut last_reconnect = Instant::now();
         let mut last_static_sig = String::new();
+ let mut frame = Vec::new();
 
         loop {
             if engine.force_quit.load(Ordering::Relaxed) {
@@ -123,10 +126,12 @@ fn spawn_engine_loop(engine: Arc<SharedEngine>) {
                 break;
             }
 
-            if last_telemetry.elapsed() >= Duration::from_millis(1000) {
+// Follow clock boundaries instead of accumulating the static loop sleep.
+ let second = chrono::Utc::now().timestamp();
+ if last_telemetry != Some(second){
                 let snap = collector.sample();
                 *engine.telemetry.lock() = snap;
-                last_telemetry = Instant::now();
+ last_telemetry = Some(second);
             }
 
             let cfg = engine.config.lock().clone();
@@ -158,7 +163,7 @@ fn spawn_engine_loop(engine: Arc<SharedEngine>) {
                     0
                 };
                 let sig = format!(
-                    "{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                    "{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
                     telem.clock,
                     sec_key,
                     telem.date_str,
@@ -183,26 +188,25 @@ fn spawn_engine_loop(engine: Arc<SharedEngine>) {
                     cfg.show_gpu_usage,
                     cfg.show_gpu_power,
                     cfg.show_gpu_freq,
-                    cfg.show_ram_usage
+                    cfg.show_ram_usage,
+ cfg.show_gpu_hotspot,
+ telem.gpu_hotspot
                 );
                 if dirty || sig != last_static_sig {
-                    let mut comp = engine.compositor.lock();
-                    let frame = comp.render_next_rgb565(&cfg, &telem, false);
-                    let _ = usb.push_frame(frame);
-                    drop(comp);
-                    *engine.device.lock() = usb.status();
-                    last_static_sig = sig;
+                    engine.compositor.lock().render_panel(&cfg, &telem, false, usb.is_air(), &mut frame);
+ if usb.push_frame(&frame).is_ok() {
+ last_static_sig = sig;
+ } else{ engine.config_dirty.store(true, Ordering::Relaxed); }
+ *engine.device.lock() = usb.status();
                 }
                 std::thread::sleep(Duration::from_millis(180));
             } else {
                 let frame_start = Instant::now();
-                let mut comp = engine.compositor.lock();
-                let frame = comp.render_next_rgb565(&cfg, &telem, true);
-                let _ = usb.push_frame(frame);
-                drop(comp);
+                engine.compositor.lock().render_panel(&cfg, &telem, true, usb.is_air(), &mut frame);
+ let _ = usb.push_frame(&frame);
                 *engine.device.lock() = usb.status();
 
-                let interval = Duration::from_millis((1000 / cfg.fps.clamp(10, 60)) as u64);
+                let interval = Duration::from_secs_f64(1.0/ cfg.fps.clamp(10, if usb.is_air(){ 30 } else{ 60 }) as f64);
                 let elapsed = frame_start.elapsed();
                 if elapsed < interval {
                     std::thread::sleep(interval - elapsed);
@@ -281,6 +285,14 @@ fn get_preview_frame(engine: tauri::State<'_, Arc<SharedEngine>>) -> tauri::ipc:
 }
 
 #[tauri::command]
+fn get_moontide_preview(engine: tauri::State<'_, Arc<SharedEngine>>) -> tauri::ipc::Response {
+ let config = engine.config.lock().clone();
+ let telemetry = engine.telemetry.lock().clone();
+ let rgba = engine.compositor.lock().moontide_preview(&config, &telemetry);
+ tauri::ipc::Response::new(rgba)
+}
+
+#[tauri::command]
 fn install_pawnio() -> Result<(), String> {
     pawnio::install_embedded_pawnio()
 }
@@ -302,6 +314,23 @@ fn relaunch_admin(app: AppHandle, engine: tauri::State<'_, Arc<SharedEngine>>) -
     std::thread::sleep(Duration::from_millis(260));
     app.exit(0);
     Ok(())
+}
+
+async fn admin_startup_state(desired: Option<bool>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || startup::admin_startup(desired))
+        .await
+        .map_err(|_| "登录启动操作失败".to_string())?
+        .map_err(String::from)
+}
+
+#[tauri::command]
+async fn get_admin_startup() -> Result<bool, String> {
+    admin_startup_state(None).await
+}
+
+#[tauri::command]
+async fn set_admin_startup(enabled: bool) -> Result<bool, String> {
+    admin_startup_state(Some(enabled)).await
 }
 
 fn webview_data_dir() -> PathBuf {
@@ -362,6 +391,14 @@ fn open_or_focus_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The UAC parent must not own the singleton or start the engine.
+    let Some(start_silent) = startup::launch_mode(
+        std::env::args_os().skip(1),
+        is_elevated,
+        telemetry::request_admin_startup,
+    ) else {
+        return;
+    };
     if !acquire_single_instance_mutex() {
         return;
     }
@@ -378,11 +415,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             get_preview_frame,
+            get_moontide_preview,
             apply_config,
             relaunch_admin,
+            get_admin_startup,
+            set_admin_startup,
             install_pawnio
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "打开控制台", true, None::<&str>)?;
             let toggle_item = MenuItem::with_id(app, "toggle", "暂停 / 恢复推屏", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 VK-Cool Lite", true, None::<&str>)?;
@@ -433,7 +473,7 @@ pub fn run() {
                 });
             });
 
-            let start_silent = std::env::args().any(|a| a == "--silent");
+
             if !start_silent {
                 open_or_focus_main_window(app.handle());
             }

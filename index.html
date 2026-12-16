@@ -101,6 +101,30 @@
       color: var(--text-secondary);
     }
 
+    .startup {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      margin: 0 12px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .startup .t-name { cursor: pointer; }
+    .startup input:disabled + .slider { opacity: 0.55; cursor: not-allowed; }
+    .startup input:indeterminate + .slider::before { transform: translateX(8px); }
+    .startup input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .startup-copy { min-width: 0; }
+    .startup-copy span {
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #startup-status { color: var(--accent); }
+    #startup-status.error { color: var(--rose); }
+    #startup-retry { flex-shrink: 0; }
+
     .top-right {
       display: flex;
       align-items: center;
@@ -234,7 +258,7 @@
       box-shadow: var(--shadow-lcd);
     }
 
-    .lcd-screen {
+    .lcd-screen{
       position: relative;
       width: 100%;
       height: 100%;
@@ -474,17 +498,17 @@
       color: var(--muted);
     }
 
-    /* Builtin Theme Picker (3x2 compact grid: 4 bright light + 2 dark) */
+    /* Six swatches and a double-width seascape in two rows. */
     .theme-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 6px;
     }
     .theme-btn {
       display: flex;
       align-items: center;
       gap: 7px;
-      padding: 6px 8px;
+      padding:6px;
       border-radius: 9px;
       border: 1px solid var(--border);
       background: var(--subtle);
@@ -527,6 +551,40 @@
     .theme-desc {
       font-size: 10px;
       color: var(--muted);
+    }
+
+    .theme-btn[data-theme="moontide"] {
+      position: relative;
+      grid-column: span 2;
+      overflow: hidden;
+      padding-left: 14px;
+      background: radial-gradient(ellipse 48% 110% at 72% 78%, #486bae, transparent),
+        linear-gradient(115deg, #101735, #232868);
+      border-color: #263773;
+    }
+    .moon-sea {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .moon-sea + .theme-meta { position: relative; }
+    .moon-sea + .theme-meta .theme-name { color: #fff; letter-spacing: 0.18em; }
+    .moon-sea + .theme-meta .theme-desc { color: #b7deff; }
+    .theme-btn[data-theme="moontide"]:hover { filter: brightness(1.14); }
+    .theme-btn[data-theme="moontide"].active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px #8ee7ff, 0 2px 9px #2861b633;
+    }
+    .theme-btn[data-theme="moontide"].active::after {
+      content: "";
+      position: absolute;
+      right: 12px;
+      width: 5px;
+      height: 10px;
+      border: solid #b0faff;
+      border-width: 0 2px 2px 0;
+      transform: rotate(45deg);
     }
 
     /* Unified Media Dropzone */
@@ -579,7 +637,7 @@
       flex-shrink: 0;
     }
 
-    /* Telemetry switches (compact 2-column grid — zero scrollbar even with 11 toggles) */
+    /* Telemetry switches: six rows, two columns. */
     .telemetry-card {
       flex: 1;
       min-height: 0;
@@ -601,8 +659,7 @@
       gap: 6px;
     }
     .t-row:hover { background: var(--subtle); }
-    .t-row.full-row {
-      grid-column: 1 / -1;
+    .t-row:nth-last-child(-n +2){
       margin-top: 2px;
       padding-top: 7px;
       border-top: 1px solid var(--border);
@@ -706,12 +763,24 @@
             </svg>
           </span>
           <span class="brand-name">VK-Cool Lite</span>
-          <span class="res-chip">480×480</span>
+          <span class="res-chip">USB</span>
+        </div>
+        <div class="startup">
+          <label class="t-name" for="admin-startup">管理员自启</label>
+          <label class="switch">
+            <input type="checkbox" id="admin-startup" disabled aria-describedby="startup-hint startup-status" />
+            <span class="slider"></span>
+          </label>
+          <div class="startup-copy">
+            <span id="startup-hint">当前用户登录后需确认 UAC，确认后进入托盘，取消则本次不启动。</span>
+            <span id="startup-status" role="status">读取中…</span>
+          </div>
+          <button class="btn-mini" id="startup-retry" type="button" hidden>重试</button>
         </div>
         <div class="top-right">
           <div class="sync-status" id="sync-status">
             <span class="spinner"></span>
-            <span id="sync-text">已同步</span>
+            <span id="sync-text">配置</span>
           </div>
           <div class="dev-pill">
             <span class="dev-led" id="dev-led"></span>
@@ -727,7 +796,7 @@
       <section class="left-col">
         <div class="stage-card">
           <div class="stage-head">
-            <span class="stage-label">水冷屏幕实时预览</span>
+            <span class="stage-label">屏幕实时预览</span>
             <span class="stage-meta" id="stage-meta">STATIC</span>
           </div>
 
@@ -746,6 +815,7 @@
                   <div class="hud-pill gpu" id="hud-gpu">
                     <span id="hud-gpu-l1">GPU --</span>
                     <span class="hud-pill-sub" id="hud-gpu-l2" style="display:none"></span>
+                    <span class="hud-pill-sub" id="hud-gpu-hotspot" style="display:none"></span>
                   </div>
                 </div>
                 <div class="hud-center" id="hud-center">
@@ -780,7 +850,7 @@
           <div class="ctrl-row">
             <span class="ctrl-label" style="min-width:60px">屏幕输出</span>
             <span class="card-sub" id="push-state-label" style="flex:1;text-align:right;margin-right:4px">推流中</span>
-            <label class="switch" title="开启或暂停向水冷屏幕推送画面">
+            <label class="switch" title="开启或暂停向屏幕推送画面">
               <input type="checkbox" id="push-toggle" checked />
               <span class="slider"></span>
             </label>
@@ -837,6 +907,20 @@
               <span class="theme-meta">
                 <span class="theme-name">机械表盘</span>
                 <span class="theme-desc">深灰 · 红秒针</span>
+              </span>
+            </button>
+            <button class="theme-btn" data-theme="moontide">
+              <svg class="moon-sea" viewBox="0 0 230 44" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+                <circle cx="165" cy="18" r="17" fill="#92ddff" fill-opacity=".12" stroke="#99dfff" stroke-opacity=".35" />
+                <circle cx="165" cy="18" r="11" fill="#e7faff" />
+                <path fill="#abebff" d="M114,9l1,3 3,1 -3,1 -1,3 -1,-3 -3,-1 3,-1z M198,14l1,2 2,1 -2,1 -1,2 -1,-2 -2,-1 2,-1z" />
+                <path fill="#112355" stroke="#65dbf3" stroke-width=".8" d="M80,35Q113,20 142,27T195,26T245,29V50H80Z" />
+                <path fill="#0b183d" d="M63,46Q105,28 142,36T213,33L240,32V50H63Z" />
+                <path stroke="#a5f2ff" stroke-linecap="round" d="M153,31h24m-17,3h10m-15,3h16m-7,3h4" />
+              </svg>
+              <span class="theme-meta">
+                <span class="theme-name">月潮</span>
+                <span class="theme-desc">深靛夜海 · 月轮</span>
               </span>
             </button>
           </div>
@@ -925,6 +1009,14 @@
               </div>
             </div>
             <div class="t-row">
+              <label class="t-name" for="sw-gpu-hotspot">GPU 热点</label>
+              <div class="t-right">
+                <span class="live-val muted" id="val-gpu-hotspot">--°C</span>
+                <label class="switch"><input type="checkbox" id="sw-gpu-hotspot" /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="t-row">
               <span class="t-name">时钟日期</span>
               <div class="t-right">
                 <span class="live-val" id="val-clock">--:--</span>
@@ -932,7 +1024,7 @@
               </div>
             </div>
 
-            <div class="t-row full-row">
+            <div class="t-row">
               <span class="t-name">红蓝通道校准 (RGB / BGR)</span>
               <div class="t-right">
                 <label class="switch"><input type="checkbox" id="sw-swap-rb" /><span class="slider"></span></label>

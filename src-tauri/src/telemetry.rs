@@ -25,6 +25,7 @@ pub struct TelemetrySnapshot {
     pub cpu_temp_note: Option<String>,
     pub cpu_temp_action: Option<String>, // "install_pawnio" | "relaunch_admin"
     pub gpu_temp: Option<u32>,
+    pub gpu_hotspot: Option<u32>,
     pub gpu_usage: Option<u32>,
     pub gpu_power_w: Option<u32>,
     pub gpu_freq_mhz: Option<u32>,
@@ -215,7 +216,7 @@ const WAKE_EVENT_NAME: &str = "Local\\VKCoolLiteWakeEvent\0";
 pub fn acquire_single_instance_mutex() -> bool {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     let name: Vec<u16> = "Local\\VKCoolLiteSingleInstanceMutex\0".encode_utf16().collect();
-    let wait_handoff = std::env::args().any(|a| a == "--wait-handoff");
+    let wait_handoff = std::env::args_os().any(|a| a == "--wait-handoff");
     let max_attempts = if wait_handoff { 24 } else { 1 };
 
     for attempt in 0..max_attempts {
@@ -393,10 +394,20 @@ pub fn release_single_instance_mutex() {
 
 /// Relaunch current executable with UAC elevation so Global\HWiNFO_SENS_SM2 / PawnIO can be read.
 pub fn relaunch_as_admin() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Failed to get exe path: {e}"))?;
-    let exe_w: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    runas_current("--wait-handoff")
+}
+
+pub fn request_admin_startup() -> Result<(), String> {
+    // Never forward the login switch or caller-supplied arguments to the child.
+    runas_current("--silent")
+}
+
+fn runas_current(arg: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let exe = std::env::current_exe().map_err(|_| "无法获取程序路径")?;
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
-    let args_w: Vec<u16> = "--wait-handoff\0".encode_utf16().collect();
+    let args_w: Vec<u16> = arg.encode_utf16().chain([0]).collect();
     let ret = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -413,12 +424,96 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     Ok(())
 }
 
+mod amd;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GpuSample {
+    temp: Option<u32>,
+    hotspot: Option<u32>,
+    usage: Option<u32>,
+    power_w: Option<u32>,
+    freq_mhz: Option<u32>,
+}
+
+impl GpuSample {
+    // Rank by coverage, not instantaneous load or clock speed.
+    fn rank(&self, discrete: bool) -> Option<(bool, usize, bool, bool)> {
+        let count = [
+            self.temp,
+            self.hotspot,
+            self.usage,
+            self.power_w,
+            self.freq_mhz,
+        ]
+        .into_iter()
+        .flatten()
+        .count();
+        (count > 0).then_some((discrete, count, self.power_w.is_some(), self.temp.is_some()))
+    }
+}
+
+enum GpuSource {
+    Amd(amd::Adl),
+    Nvidia(Nvml, u32),
+    Pdh,
+}
+
+impl GpuSource {
+    fn detect() -> Self {
+        let amd = amd::Adl::open();
+        let amd_rank = amd.as_ref().and_then(|(adl, s)| s.rank(adl.discrete));
+        if let Ok(nvml) = Nvml::init() {
+            let mut best = amd_rank;
+            let mut selected = None;
+            for index in 0..nvml.device_count().unwrap_or(0) {
+                let rank = Self::nvml_sample(&nvml, index).rank(true);
+                if rank > best || (rank.is_some() && rank == best && selected.is_none()) {
+                    best = rank;
+                    selected = Some(index);
+                }
+            }
+            if let Some(index) = selected {
+                return Self::Nvidia(nvml, index);
+            }
+        }
+        amd.map_or(Self::Pdh, |(adl, _)| Self::Amd(adl))
+    }
+
+    fn nvml_sample(nvml: &Nvml, index: u32) -> GpuSample {
+        let Ok(dev) = nvml.device_by_index(index) else {
+            return GpuSample::default();
+        };
+        GpuSample {
+            temp: dev.temperature(TemperatureSensor::Gpu).ok(),
+            hotspot: None,
+            usage: dev.utilization_rates().ok().map(|r| r.gpu),
+            power_w: dev
+                .power_usage()
+                .ok()
+                .map(|mw| (mw as f64 / 1000.0).round() as u32),
+            freq_mhz: dev.clock_info(Clock::Graphics).ok(),
+        }
+    }
+
+    fn sample(&mut self, pdh_usage: Option<u32>) -> GpuSample {
+        // PDH's busiest engine need not belong to the selected adapter.
+        match self {
+            Self::Amd(adl) => adl.sample(),
+            Self::Nvidia(nvml, index) => Self::nvml_sample(nvml, *index),
+            Self::Pdh => GpuSample {
+                usage: pdh_usage,
+                ..GpuSample::default()
+            },
+        }
+    }
+}
+
 pub struct TelemetryCollector {
     prev_idle: u64,
     prev_kernel: u64,
     prev_user: u64,
     has_prev: bool,
-    nvml: Option<Nvml>,
+    gpu: GpuSource,
     pawnio: PawnIoAmdSensor,
     cpu_base_mhz: u32,
     pdh_query: *mut c_void,
@@ -484,6 +579,7 @@ fn sample_ram_usage() -> u32 {
 
 impl TelemetryCollector {
     pub fn new() -> Self {
+        let gpu = GpuSource::detect();
         let mut pdh_query: *mut c_void = std::ptr::null_mut();
         let mut pdh_perf_counter: *mut c_void = std::ptr::null_mut();
         let mut pdh_gpu_counter: *mut c_void = std::ptr::null_mut();
@@ -499,7 +595,9 @@ impl TelemetryCollector {
                 if PdhAddEnglishCounterW(pdh_query, cpu_counter_path.as_ptr(), 0, &mut pdh_perf_counter) != 0 {
                     pdh_perf_counter = std::ptr::null_mut();
                 }
-                if PdhAddEnglishCounterW(pdh_query, gpu_counter_path.as_ptr(), 0, &mut pdh_gpu_counter) != 0 {
+                if matches!(gpu, GpuSource::Pdh)
+                    && PdhAddEnglishCounterW(pdh_query, gpu_counter_path.as_ptr(), 0, &mut pdh_gpu_counter) != 0
+                {
                     pdh_gpu_counter = std::ptr::null_mut();
                 }
                 if !pdh_perf_counter.is_null() || !pdh_gpu_counter.is_null() {
@@ -516,7 +614,7 @@ impl TelemetryCollector {
             prev_kernel: 0,
             prev_user: 0,
             has_prev: false,
-            nvml: Nvml::init().ok(),
+            gpu,
             pawnio: PawnIoAmdSensor::new(),
             cpu_base_mhz: query_cpu_base_mhz(),
             pdh_query,
@@ -700,24 +798,7 @@ impl TelemetryCollector {
         let (cpu_freq_ghz, pdh_gpu_usage) = self.collect_pdh();
         let ram_usage = sample_ram_usage();
 
-        let (gpu_temp, nvml_gpu_usage, gpu_power_w, gpu_freq_mhz) = if let Some(ref nvml) = self.nvml {
-            if let Ok(dev) = nvml.device_by_index(0) {
-                let t = dev.temperature(TemperatureSensor::Gpu).ok();
-                let u = dev.utilization_rates().ok().map(|r| r.gpu);
-                let pw = dev
-                    .power_usage()
-                    .ok()
-                    .map(|mw| ((mw as f64) / 1000.0).round() as u32);
-                let clk = dev.clock_info(Clock::Graphics).ok();
-                (t, u, pw, clk)
-            } else {
-                (None, None, None, None)
-            }
-        } else {
-            (None, None, None, None)
-        };
-        // Prefer Windows PDH GPU Engine utilization (matches Task Manager & avoids NVML low-clock inflation)
-        let gpu_usage = pdh_gpu_usage.or(nvml_gpu_usage);
+        let gpu = self.gpu.sample(pdh_gpu_usage);
 
         let now = Local::now();
         let clock = now.format("%H:%M").to_string();
@@ -734,10 +815,11 @@ impl TelemetryCollector {
             cpu_freq_ghz,
             cpu_temp_note,
             cpu_temp_action,
-            gpu_temp,
-            gpu_usage,
-            gpu_power_w,
-            gpu_freq_mhz,
+            gpu_temp: gpu.temp,
+            gpu_hotspot: gpu.hotspot,
+            gpu_usage: gpu.usage,
+            gpu_power_w: gpu.power_w,
+            gpu_freq_mhz: gpu.freq_mhz,
             ram_usage,
             clock,
             clock_sec,

@@ -1,3 +1,5 @@
+mod moontide;
+
 use crate::telemetry::TelemetrySnapshot;
 use crate::usb_display::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -31,6 +33,7 @@ pub enum BuiltinTheme {
     Mint,
     Aurora,
     Precision,
+ Moontide,
 }
 
 impl BuiltinTheme {
@@ -60,6 +63,7 @@ pub struct DisplayConfig {
     pub show_cpu_power: bool,
     pub show_cpu_freq: bool,
     pub show_gpu_temp: bool,
+ pub show_gpu_hotspot: bool,
     pub show_gpu_usage: bool,
     pub show_gpu_power: bool,
     pub show_gpu_freq: bool,
@@ -82,6 +86,7 @@ impl Default for DisplayConfig {
             show_cpu_power: false,
             show_cpu_freq: false,
             show_gpu_temp: true,
+ show_gpu_hotspot: false,
             show_gpu_usage: false,
             show_gpu_power: false,
             show_gpu_freq: false,
@@ -132,14 +137,21 @@ impl FrameCompositor {
     /// Return a lightweight 240x240 RGBA8 preview directly from already-decoded RGB565 RAM frames.
     /// Zero FFmpeg overhead, zero browser video hardware decoding (0% Video Decode GPU usage).
     pub fn current_preview_rgba240(&self) -> Vec<u8> {
-        const PW: usize = 240;
-        const PH: usize = 240;
-        let mut rgba = vec![0u8; PW * PH * 4];
-        if self.frames_rgb565.is_empty() {
-            return rgba;
-        }
-        let idx = self.frame_index.min(self.frames_rgb565.len() - 1);
-        let src = &self.frames_rgb565[idx];
+ let idx = self.frame_index.min(self.frames_rgb565.len().saturating_sub(1));
+ Self::preview_rgba240(self.frames_rgb565.get(idx).map_or(&[], Vec::as_slice))
+ }
+
+ /// Compose before brightness and R/B conversion, independent of panel state.
+ pub fn moontide_preview(&self, cfg: &DisplayConfig, t: &TelemetrySnapshot) -> Vec<u8> {
+ let mut pixels = moontide::background().to_vec();
+ moontide::draw(&mut pixels, self.font.as_ref(), cfg, t);
+ Self::preview_rgba240(&pixels)
+ }
+
+ fn preview_rgba240(src: &[u16]) -> Vec<u8> {
+ const PW: usize =240;
+ const PH: usize =240;
+ let mut rgba = vec![0u8; PW * PH *4];
         if src.len() < PIXEL_COUNT {
             return rgba;
         }
@@ -163,7 +175,31 @@ impl FrameCompositor {
         rgba
     }
 
-    /// Compose next frame directly in RGB565 with zero per-frame allocations and integer LUT brightness.
+ /// AL125 keeps the entire square canvas, with no side gutters.
+ pub fn render_panel(
+ &mut self, cfg: &DisplayConfig, telemetry: &TelemetrySnapshot,
+ advance: bool, air: bool, output: &mut Vec<u8>,
+ ) {
+ use crate::usb_display::AIR_SIDE;
+ if !air {
+ let pixels = self.render_next_rgb565(cfg, telemetry, advance);
+ output.clear();
+ output.extend_from_slice(pixels);
+ return;
+ }
+ let mut local = cfg.clone();
+ local.swap_rb = !cfg.swap_rb;
+ let pixels = self.render_next_rgb565(&local, telemetry, advance);
+ output.resize(AIR_SIDE * AIR_SIDE *2, 0);
+ for (src, row) in pixels.chunks_exact(FRAME_WIDTH as usize *2).step_by(2)
+ .zip(output.chunks_exact_mut(AIR_SIDE *2)) {
+ for (pixel, dst) in src.chunks_exact(4).zip(row.chunks_exact_mut(2)) {
+ dst.copy_from_slice(&pixel[..2]);
+ }
+ }
+ }
+
+ /// Compose next frame directly in RGB565 with zero per-frame allocations and integer LUT brightness.
     pub fn render_next_rgb565(
         &mut self,
         cfg: &DisplayConfig,
@@ -230,6 +266,10 @@ impl FrameCompositor {
     }
 
     fn draw_hud(&mut self, cfg: &DisplayConfig, t: &TelemetrySnapshot, light_mode: bool) {
+ if cfg.media_kind == MediaKind::Builtin && cfg.builtin_theme == BuiltinTheme::Moontide {
+ moontide::draw(&mut self.work_pixels, self.font.as_ref(), cfg, t);
+ return;
+ }
         let Some(font) = self.font.clone() else {
             return;
         };
@@ -304,6 +344,9 @@ impl FrameCompositor {
         if cfg.show_gpu_usage {
             gpu_l1.push(t.gpu_usage.map(|v| format!("{v}%")).unwrap_or_else(|| "--%".to_string()));
         }
+ if cfg.show_gpu_hotspot {
+ gpu_l1.push(hotspot_label(t.gpu_hotspot));
+ }
         let mut gpu_l2 = Vec::new();
         if cfg.show_gpu_power {
             gpu_l2.push(t.gpu_power_w.map(|v| format!("{v}W")).unwrap_or_else(|| "--W".to_string()));
@@ -316,6 +359,7 @@ impl FrameCompositor {
             let sub_scale = PxScale::from(19.0);
             if !gpu_l1.is_empty() && !gpu_l2.is_empty() {
                 let s1 = format!("GPU {}", gpu_l1.join(" · "));
+ let main_scale = fit_scale(&font, &s1, main_scale.x, 196.0);
                 let s2 = gpu_l2.join(" · ");
                 let w1 = measure_text_width(&font, main_scale, &s1);
                 let w2 = measure_text_width(&font, sub_scale, &s2);
@@ -330,6 +374,7 @@ impl FrameCompositor {
                 } else {
                     format!("GPU {}", gpu_l2.join(" · "))
                 };
+ let main_scale = fit_scale(&font, &s1, main_scale.x, 196.0);
                 let w1 = measure_text_width(&font, main_scale, &s1);
                 let pw = (w1.ceil() as u32 + 26).clamp(112, 216);
                 let x0 = FRAME_WIDTH - 20 - pw;
@@ -415,6 +460,7 @@ impl FrameCompositor {
         let hr_ang = (hr / 12.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
 
         match theme {
+ BuiltinTheme::Moontide => {}// Drawn with the landscape HUD.
             BuiltinTheme::Glacier | BuiltinTheme::Mint | BuiltinTheme::Precision => {
                 // High-contrast analog watch face with bold hour/minute hands, vivid ticking second hand, and digital HH:MM:SS
                 let (hr_col, min_col, sec_col, pivot_in, date_col, dig_col, dig_bg) = match theme {
@@ -740,6 +786,7 @@ fn generate_builtin_theme(theme: &BuiltinTheme) -> Vec<u16> {
             fill_circle_565(&mut pixels, cx, cy, 162.0, [10, 18, 34, 150]);
             draw_ring_arc_565(&mut pixels, cx, cy, 156.0, 5.2, 0.0, std::f32::consts::TAU, [51, 65, 85, 200]);
         }
+ BuiltinTheme::Moontide => pixels.copy_from_slice(moontide::background()),
         BuiltinTheme::Precision => {
             // High-contrast obsidian luxury chronograph + bold luminous watch indices
             for y in 0..FRAME_HEIGHT {
@@ -1061,6 +1108,15 @@ fn blend_rounded_rect_565(pixels: &mut [u16], x0: u32, y0: u32, w: u32, h: u32, 
         }
     }
 
+}
+
+fn hotspot_label(temp: Option<u32>) -> String {
+ temp.map_or_else(|| "HOT --°C".into(), |v| format!("HOT{v}°C"))
+}
+
+fn fit_scale(font: &FontArc, text: &str, size: f32, width: f32) -> PxScale {
+ let measured = measure_text_width(font, PxScale::from(size), text);
+ PxScale::from(size * (width/ measured.max(width)))
 }
 
 fn measure_text_width(font: &FontArc, scale: PxScale, text: &str) -> f32 {

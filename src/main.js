@@ -15,6 +15,7 @@ const state = {
   show_cpu_power: false,
   show_cpu_freq: false,
   show_gpu_temp: true,
+  show_gpu_hotspot: false,
   show_gpu_usage: false,
   show_gpu_power: false,
   show_gpu_freq: false,
@@ -29,6 +30,7 @@ let lastTelemetry = {
   cpu_freq_ghz: null,
   cpu_temp_note: null,
   gpu_temp: null,
+  gpu_hotspot: null,
   gpu_usage: null,
   gpu_power_w: null,
   gpu_freq_mhz: null,
@@ -65,6 +67,7 @@ const hudCpuL2 = document.getElementById('hud-cpu-l2');
 const hudGpu = document.getElementById('hud-gpu');
 const hudGpuL1 = document.getElementById('hud-gpu-l1');
 const hudGpuL2 = document.getElementById('hud-gpu-l2');
+const hudGpuHotspot = document.getElementById('hud-gpu-hotspot');
 const hudCenter = document.getElementById('hud-center');
 const hudCenterClock = document.getElementById('hud-center-clock');
 const hudCenterDate = document.getElementById('hud-center-date');
@@ -88,6 +91,7 @@ const valCpuTemp = document.getElementById('val-cpu-temp');
 const valCpuPower = document.getElementById('val-cpu-power');
 const valCpuFreq = document.getElementById('val-cpu-freq');
 const valGpuTemp = document.getElementById('val-gpu-temp');
+const valGpuHotspot = document.getElementById('val-gpu-hotspot');
 const valGpuUsage = document.getElementById('val-gpu-usage');
 const valGpuPower = document.getElementById('val-gpu-power');
 const valGpuFreq = document.getElementById('val-gpu-freq');
@@ -99,6 +103,7 @@ const swCpuTemp = document.getElementById('sw-cpu-temp');
 const swCpuPower = document.getElementById('sw-cpu-power');
 const swCpuFreq = document.getElementById('sw-cpu-freq');
 const swGpuTemp = document.getElementById('sw-gpu-temp');
+const swGpuHotspot = document.getElementById('sw-gpu-hotspot');
 const swGpuUsage = document.getElementById('sw-gpu-usage');
 const swGpuPower = document.getElementById('sw-gpu-power');
 const swGpuFreq = document.getElementById('sw-gpu-freq');
@@ -137,10 +142,12 @@ function updateViewportScale() {
 const LIGHT_THEMES = new Set(['glacier', 'daylight', 'sky', 'mint']);
 
 /**
- * Draw crisp procedural 480x480-equivalent builtin theme + live ticking second hand onto HiDPI 2D canvas.
- * Matches Rust compositor 1:1 with zero GPU decode overhead (updates only at 1 Hz when second ticks).
- */
+  * Draw crisp procedural 480x480-equivalent builtin theme + live ticking second hand onto HiDPI 2D canvas.
+  * Matches Rust compositor 1:1 with zero GPU decode overhead (updates only at 1 Hz when second ticks).
+  */
 function drawBuiltinThemeCanvas(theme) {
+  // Keep the composited frame at its native resolution, even on resize.
+  if (theme === 'moontide') return;
   const dpr = (window.devicePixelRatio || 1) * currentUiScale;
   const size = Math.round((themeCanvas.clientWidth || 330) * dpr);
   if (themeCanvas.width !== size || themeCanvas.height !== size) {
@@ -422,7 +429,35 @@ function syncPreviewLoopState() {
   }
 }
 
+function isMoontide() {
+  return state.media_kind === 'builtin' && state.builtin_theme === 'moontide';
+}
+
+let moonInFlight = false;
+async function refreshMoontide() {
+  if (!isMoontide() || moonInFlight) return;
+  const seq = syncSeq;
+  moonInFlight = true;
+  try {
+    const buf = await invoke('get_moontide_preview');
+    if (seq !== syncSeq || !isMoontide()) return;
+    if (buf?.byteLength !== 240 * 240 * 4) throw new Error('月潮预览帧尺寸错误');
+    const frame = new ImageData(new Uint8ClampedArray(buf), 240, 240);
+    themeCanvas.getContext('2d').putImageData(frame, 0, 0);
+  } catch (err) {
+    if (seq === syncSeq && isMoontide()) console.warn('月潮预览失败', err);
+  } finally {
+    moonInFlight = false;
+  }
+}
+
 function updatePreviewMedia() {
+  // The native frame includes the HUD but still needs the LCD brightness filter.
+  const moon = isMoontide();
+  if (moon && hudLayer.style.display !== 'none') {
+    themeCanvas.width = themeCanvas.height = 240;
+  }
+  hudLayer.style.display = moon ? 'none' : '';
   lcdScreen.style.filter = `brightness(${Math.max(20, state.brightness)}%)`;
 
   if (state.media_kind === 'builtin' || !state.media_path) {
@@ -488,6 +523,10 @@ function renderTelemetry(t) {
   setLiveVal(valGpuPower, t.gpu_power_w != null ? `${t.gpu_power_w}W` : '--W', t.gpu_power_w != null);
   setLiveVal(valGpuFreq, t.gpu_freq_mhz != null ? `${t.gpu_freq_mhz}M` : '--M', t.gpu_freq_mhz != null);
 
+  const hotspot = t.gpu_hotspot != null ? `${t.gpu_hotspot}°C` : '--°C';
+  setLiveVal(valGpuHotspot, hotspot, t.gpu_hotspot != null);
+  if (isMoontide()) return;
+
   // Match HUD theme & layout 1:1 with Rust compositor
   const isLightHud = state.media_kind === 'builtin' && LIGHT_THEMES.has(state.builtin_theme);
   hudLayer.className = `hud-layer ${isLightHud ? 'light-hud' : 'dark-hud'}`;
@@ -518,6 +557,11 @@ function renderTelemetry(t) {
   const gpuL2 = [];
   if (state.show_gpu_power) gpuL2.push(t.gpu_power_w != null ? `${t.gpu_power_w}W` : '--W');
   if (state.show_gpu_freq) gpuL2.push(t.gpu_freq_mhz != null ? `${t.gpu_freq_mhz}M` : '--M');
+
+  const hotspotOnly = state.show_gpu_hotspot && !gpuL1.length && !gpuL2.length;
+  if (hotspotOnly) gpuL1.push('HOT ' + hotspot);
+  hudGpuHotspot.style.display = state.show_gpu_hotspot && !hotspotOnly ? 'block' : 'none';
+  hudGpuHotspot.textContent = 'HOT ' + hotspot;
 
   if (gpuL1.length && gpuL2.length) {
     hudGpu.style.display = 'flex';
@@ -554,11 +598,15 @@ function renderTelemetry(t) {
 
 function renderDevice(dev) {
   lastDevice = dev;
+  const air = dev.connected && dev.resolution === '240x240';
+  swSwapRb.checked = air ? !state.swap_rb : state.swap_rb;
+  document.querySelector('.res-chip').textContent = dev.connected ? dev.resolution.replace('x','×') : 'USB';
+  document.querySelector('.stage-label').textContent = air ? 'AL125 方屏预览' : '屏幕实时预览';
   if (dev.connected) {
     devLed.className = 'dev-led on';
-    devText.textContent = `${dev.device_name} 已连接`;
+    devText.textContent = dev.error || `${dev.device_name} · ${!state.pushing ? "已暂停" : dev.sent_frames ? `${dev.sent_frames} 帧` : "等待首帧"}`;
     const isStatic = state.fps === 0 || state.media_kind === 'builtin' || state.media_kind === 'image';
-    stageMeta.textContent = !state.pushing ? '已暂停' : isStatic ? 'STATIC' : `${state.fps} FPS`;
+    stageMeta.textContent = !state.pushing ? '已暂停' : isStatic ? 'STATIC' : `${air ? Math.min(30, state.fps) : state.fps} FPS`;
   } else {
     devLed.className = 'dev-led off';
     devText.textContent = dev.error ? `未连接 (${dev.error})` : '未连接';
@@ -578,11 +626,11 @@ function syncUi() {
   swCpuPower.checked = Boolean(state.show_cpu_power);
   swCpuFreq.checked = Boolean(state.show_cpu_freq);
   swGpuTemp.checked = state.show_gpu_temp;
+  swGpuHotspot.checked = Boolean(state.show_gpu_hotspot);
   swGpuUsage.checked = state.show_gpu_usage;
   swGpuPower.checked = Boolean(state.show_gpu_power);
   swGpuFreq.checked = Boolean(state.show_gpu_freq);
   swRamUsage.checked = Boolean(state.show_ram_usage);
-  swSwapRb.checked = state.swap_rb;
 
   document.querySelectorAll('#fps-seg .seg-btn').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.fps) === state.fps);
@@ -609,12 +657,12 @@ function syncUi() {
 }
 
 /**
- * Push config to Rust backend with explicit in-flight state & debounce support.
- */
+  * Push config to Rust backend with explicit in-flight state & debounce support.
+  */
 function scheduleApply(delayMs = 0, busyMsg = '同步中...') {
   if (syncTimer) clearTimeout(syncTimer);
+  const mySeq = ++syncSeq;
   syncTimer = setTimeout(async () => {
-    const mySeq = ++syncSeq;
     setSyncState('busy', busyMsg);
     try {
       const snap = await invoke('apply_config', { newConfig: { ...state } });
@@ -624,11 +672,12 @@ function scheduleApply(delayMs = 0, busyMsg = '同步中...') {
       cacheMeta.textContent = `缓存 ${snap.cached_frames} 帧`;
       renderTelemetry(snap.telemetry);
       renderDevice(snap.device);
+      refreshMoontide();
       if (state.media_kind === 'video' || state.media_kind === 'gif') {
         fetchSinglePreviewFrame();
         syncPreviewLoopState();
       }
-      setSyncState('', '已同步');
+      setSyncState('', '配置已保存');
     } catch (err) {
       if (mySeq !== syncSeq) return;
       setSyncState('error', `失败: ${err}`);
@@ -690,6 +739,7 @@ pushToggle.addEventListener('change', () => {
   [swCpuPower, 'show_cpu_power'],
   [swCpuFreq, 'show_cpu_freq'],
   [swGpuTemp, 'show_gpu_temp'],
+  [swGpuHotspot, 'show_gpu_hotspot'],
   [swGpuUsage, 'show_gpu_usage'],
   [swGpuPower, 'show_gpu_power'],
   [swGpuFreq, 'show_gpu_freq'],
@@ -697,7 +747,7 @@ pushToggle.addEventListener('change', () => {
   [swSwapRb, 'swap_rb'],
 ].forEach(([el, key]) => {
   el.addEventListener('change', () => {
-    state[key] = el.checked;
+    state[key] = key === 'swap_rb' && lastDevice.resolution === '240x240' ? !el.checked : el.checked;
     renderTelemetry(lastTelemetry);
     scheduleApply(0, '同步叠加项...');
   });
@@ -718,6 +768,57 @@ dropzone.addEventListener('click', async () => {
     selectLocalFile(selected);
   }
 });
+
+// Startup belongs to the current user, not the display config or telemetry poll.
+const startup = document.getElementById('admin-startup');
+const startupStatus = document.getElementById('startup-status');
+const startupRetry = document.getElementById('startup-retry');
+const startupHint = document.getElementById('startup-hint');
+startupHint.title = startupHint.textContent;
+
+function showStartupStatus(message, error = false) {
+  startupStatus.textContent = message;
+  startupStatus.title = message;
+  startupStatus.classList.toggle('error', error);
+}
+
+async function syncStartup(enabled) {
+  const writing = enabled !== undefined;
+  startup.disabled = true;
+  startupRetry.hidden = true;
+  showStartupStatus(writing ? '保存中…' : '读取中…');
+  // Hold the lock through a double click even when IPC returns immediately.
+  const cooldown = writing ? new Promise(resolve => setTimeout(resolve, 350)) : null;
+  let failure = '';
+  try {
+    let actual;
+    if (writing) {
+      startup.checked = !enabled;
+      try {
+        actual = await invoke('set_admin_startup', { enabled });
+      } catch (err) {
+        failure = String(err) || '保存失败';
+        showStartupStatus(failure + '，正在重新读取…', true);
+      }
+    }
+    if (!writing || failure) actual = await invoke('get_admin_startup');
+    startup.indeterminate = false;
+    startup.checked = actual;
+    showStartupStatus(failure, Boolean(failure));
+    await cooldown;
+    startup.disabled = false;
+  } catch (err) {
+    startup.indeterminate = true;
+    startupRetry.hidden = false;
+    showStartupStatus('状态未知：' + err, true);
+  }
+}
+
+startup.addEventListener('change', () => {
+  if (!startup.disabled) syncStartup(startup.checked);
+});
+startupRetry.addEventListener('click', () => syncStartup());
+syncStartup();
 
 // Install PawnIO driver or elevate to read CPU Temp
 adminBtn.addEventListener('click', async () => {
@@ -771,6 +872,7 @@ new ResizeObserver(() => {
 updateViewportScale();
 
 async function poll() {
+  refreshMoontide();
   try {
     const snap = await invoke('get_state');
     const framesChanged = snap.cached_frames !== lastCachedFrames;
@@ -795,5 +897,6 @@ async function poll() {
   } catch (_) {
     syncUi();
   }
+  refreshMoontide();
   setInterval(poll, 1000);
 })();
